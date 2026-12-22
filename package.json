@@ -14,7 +14,7 @@
     "@vaadin/grid-pro": "24.7.14",
     "@vaadin/map": "24.7.14",
     "@vaadin/rich-text-editor": "24.7.14",
-    "@vaadin/vaadin-core": "24.7.22"
+    "@vaadin/vaadin-core": "24.7.23"
   },
   "files": [
     "vaadin.js"
