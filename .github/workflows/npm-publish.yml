@@ -1,0 +1,281 @@
+name: Publish to npm
+run-name: Release ${{ inputs.version }}${{ inputs.dry-run && ' - dry run' || '' }}
+
+# Releases @vaadin/vaadin 25.3 and older. TeamCity ("Release vaadin (Bower)")
+# starts this workflow on the version branch, e.g. 25.3.
+# 25.4 and newer are released from vaadin/web-components.
+#
+# Authentication uses npm trusted publishing (OIDC), no npm token is needed:
+# https://docs.npmjs.com/trusted-publishers
+#
+# IMPORTANT constraints on this file:
+#   * npm's trusted publisher config is pinned to this exact filename
+#     (vaadin/vaadin + npm-publish.yml). Renaming it breaks publishing.
+#   * The publish must stay inline here. npm validates the *calling* workflow,
+#     so moving it into a reusable workflow fails validation.
+#   * Must run on a GitHub-hosted runner; self-hosted runners are not
+#     supported by npm OIDC.
+#   * The file must exist on main and on every branch that is released.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 25.3.12. Run from the matching branch, e.g. 25.3'
+        required: true
+        type: string
+      platform-ref:
+        description: 'Branch or tag of vaadin/platform to generate from (default: the version branch)'
+        required: false
+        type: string
+        default: ''
+      dry-run:
+        description: 'Generate and validate only: no push, no publish'
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Release ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # push the dependency commit and version tag
+      id-token: write # mint the OIDC token for npm trusted publishing
+    env:
+      VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry-run }}
+    steps:
+      - name: Check inputs
+        id: check
+        env:
+          PLATFORM_REF: ${{ inputs.platform-ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+(-(alpha|beta|rc)[0-9]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a valid version, use e.g. 25.3.12 or 25.3.0-beta1"
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          if (( major > 25 || (major == 25 && minor > 3) )); then
+            echo "::error::$VERSION must be released from vaadin/web-components, only 25.3 and older are released here"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != "refs/heads/$major.$minor" ]]; then
+            if [[ "$DRY_RUN" != 'true' ]]; then
+              echo "::error::$VERSION must be released from the $major.$minor branch, not $GITHUB_REF"
+              exit 1
+            fi
+            echo "::warning::Dry run on $GITHUB_REF, the release must be run from the $major.$minor branch"
+          fi
+
+          echo "platform-ref=${PLATFORM_REF:-$major.$minor}" >> "$GITHUB_OUTPUT"
+
+      # The generator writes into ../vaadin, so both repositories are checked
+      # out as siblings to reproduce the layout the TeamCity steps assumed.
+      - name: Check out vaadin/vaadin
+        uses: actions/checkout@v7
+        with:
+          path: vaadin
+          fetch-depth: 0
+          # Credentials are kept so the version commit and tag can be pushed.
+
+      # registry-url is deliberately NOT set: it writes an
+      # `_authToken=${NODE_AUTH_TOKEN}` line into .npmrc, and an empty token
+      # makes npm consider auth configured, skip the OIDC exchange, and fail
+      # with ENEEDAUTH. See actions/setup-node#1551.
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Ensure npm supports trusted publishing
+        run: |
+          set -euo pipefail
+          npm install -g npm@latest
+          echo "node $(node --version) / npm $(npm --version)"
+          # Trusted publishing requires npm >= 11.5.1.
+          npx --yes semver -r '>=11.5.1' "$(npm --version)" >/dev/null \
+            || { echo "::error::npm $(npm --version) is too old for trusted publishing (need >= 11.5.1)"; exit 1; }
+
+      # Stable versions get latest-<major>, alpha/beta/rc versions next-<major>,
+      # but only if no newer version of that major is published. Otherwise the
+      # tag is for the minor, e.g. latest-25.3, so that releasing an old line
+      # never moves latest-25 backwards. Never plain `latest` or `next`: those
+      # belong to the versions released from vaadin/web-components.
+      - name: Choose npm dist-tag
+        id: tag
+        run: |
+          set -euo pipefail
+          # Fails the release if the published versions can't be read
+          npm view @vaadin/vaadin versions --json > "$RUNNER_TEMP/versions.json"
+          cat > "$RUNNER_TEMP/dist-tag.cjs" <<'SCRIPT'
+          const parse = (version) => {
+            const m = /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)(\d+))?$/.exec(version);
+            // Sorts alpha < beta < rc < stable
+            return m && [+m[1], +m[2], +m[3], m[4] ? ['alpha', 'beta', 'rc'].indexOf(m[4]) : 3, +(m[5] || 0)];
+          };
+          const compare = (a, b) => a.map((n, i) => n - b[i]).find((d) => d !== 0) || 0;
+
+          const published = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+          if (!Array.isArray(published) || published.length === 0) {
+            throw new Error('No published versions found');
+          }
+          const current = parse(process.env.VERSION);
+          const [major, minor] = current;
+          const stable = current[3] === 3;
+          const isOlder = published
+            .map(parse)
+            .filter((v) => v && v[0] === major && (!stable || v[3] === 3))
+            .some((v) => compare(v, current) > 0);
+          console.log(`${stable ? 'latest' : 'next'}-${major}${isOlder ? `.${minor}` : ''}`);
+          SCRIPT
+          dist_tag="$(node "$RUNNER_TEMP/dist-tag.cjs" "$RUNNER_TEMP/versions.json")"
+          echo "npm dist-tag: $dist_tag"
+          echo "dist-tag=$dist_tag" >> "$GITHUB_OUTPUT"
+
+      # If an earlier run pushed the tag but failed to publish, publish that
+      # tag instead of creating the version again.
+      - name: Check for an earlier release attempt
+        id: existing
+        working-directory: vaadin
+        run: |
+          set -euo pipefail
+          if [[ -n "$(npm view "@vaadin/vaadin@$VERSION" version 2>/dev/null || true)" ]]; then
+            echo "::error::@vaadin/vaadin@$VERSION is already published"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::notice::Tag v$VERSION already exists, publishing from that tag"
+            git checkout --detach "refs/tags/v$VERSION"
+            echo 'tagged=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'tagged=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out vaadin/platform
+        if: steps.existing.outputs.tagged == 'false'
+        uses: actions/checkout@v7
+        with:
+          repository: vaadin/platform
+          ref: ${{ steps.check.outputs.platform-ref }}
+          path: platform
+          persist-credentials: false
+
+      # Step 1: update dependencies from the platform generator.
+      - name: Generate release artifacts
+        if: steps.existing.outputs.tagged == 'false'
+        working-directory: platform
+        run: |
+          set -euo pipefail
+          (
+            cd scripts/generator
+            npm install --ignore-scripts yarn
+            node_modules/yarn/bin/yarn install
+          )
+          node scripts/generator/generate.js --platform="$VERSION" --versions=versions.json
+
+      # Only the dependencies are taken from the generated file. The version is
+      # preserved here and bumped later by `npm version`. The repository field
+      # is required for trusted publishing and is not in the platform template.
+      - name: Update package.json and bower.json
+        if: steps.existing.outputs.tagged == 'false'
+        run: |
+          set -euo pipefail
+          results=platform/scripts/generator/results
+          if [[ ! -e "$results/vaadin-package.json" ]]; then
+            echo "::error::The generator did not create vaadin-package.json"
+            exit 1
+          fi
+          old_version="$(jq -r '.version' vaadin/package.json)"
+          jq --arg version "$old_version" \
+             --arg url "git+https://github.com/$GITHUB_REPOSITORY.git" \
+             '.version = $version | .repository = {type: "git", url: $url}' \
+             "$results/vaadin-package.json" > "$RUNNER_TEMP/package.json"
+          mv "$RUNNER_TEMP/package.json" vaadin/package.json
+          if [[ -e "$results/vaadin-bower.json" && -e vaadin/bower.json ]]; then
+            cp "$results/vaadin-bower.json" vaadin/bower.json
+          fi
+          git -C vaadin --no-pager diff
+
+      # Step 2: create the dependency commit and the version commit plus tag.
+      - name: Create version commit and tag
+        if: steps.existing.outputs.tagged == 'false'
+        working-directory: vaadin
+        run: |
+          set -euo pipefail
+          git config user.name 'Vaadin Bot'
+          git config user.email 'vaadin-bot@users.noreply.github.com'
+          if git diff --quiet; then
+            echo "Dependencies unchanged; no dependency commit needed"
+          else
+            git commit -am "Update dependencies for version $VERSION"
+          fi
+          # npm version requires a clean tree, hence the commit above first.
+          npm version "$VERSION"
+          git --no-pager log --oneline -2
+
+      # Checked before the push, so that a bad package never gets tagged.
+      - name: Verify package
+        working-directory: vaadin
+        run: |
+          set -euo pipefail
+          expected="git+https://github.com/$GITHUB_REPOSITORY.git"
+          url="$(jq -r '.repository.url // empty' package.json)"
+          version="$(jq -r '.version' package.json)"
+          if [[ "$version" != "$VERSION" ]]; then
+            echo "::error::package.json version is '$version', expected '$VERSION'"
+            exit 1
+          fi
+          if [[ "$url" != "$expected" ]]; then
+            echo "::error::package.json repository.url is '$url', expected '$expected'"
+            exit 1
+          fi
+          npm publish --dry-run --access public --tag "$DIST_TAG"
+        env:
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
+
+      # Step 3: push the commit and tag together, so neither exists alone.
+      - name: Push version update
+        if: ${{ !inputs.dry-run && steps.existing.outputs.tagged == 'false' }}
+        working-directory: vaadin
+        run: git push --atomic origin "HEAD:$GITHUB_REF" "refs/tags/v$VERSION"
+
+      # Step 4: publish to npm over OIDC. No .npmrc and no NPM_TOKEN here; any
+      # _authToken present at this point would break the OIDC exchange.
+      - name: Publish to npm
+        if: ${{ !inputs.dry-run }}
+        working-directory: vaadin
+        env:
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
+        run: |
+          set -euo pipefail
+          if ! npm publish --access public --provenance --tag "$DIST_TAG"; then
+            echo "::error::Publishing failed, but v$VERSION is tagged. Check the trusted publisher on npmjs.com, then run this workflow again with the same inputs."
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        env:
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
+          PLATFORM_REF: ${{ steps.check.outputs.platform-ref }}
+          TAGGED: ${{ steps.existing.outputs.tagged }}
+        run: |
+          {
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`$VERSION\` |"
+            echo "| npm dist-tag | \`${DIST_TAG:-unknown}\` |"
+            echo "| Platform ref | \`${PLATFORM_REF:-unknown}\` |"
+            echo "| Published from existing tag | \`${TAGGED:-false}\` |"
+            echo "| Dry run | \`$DRY_RUN\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
