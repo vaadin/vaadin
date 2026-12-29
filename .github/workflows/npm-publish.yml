@@ -65,7 +65,6 @@ jobs:
           fi
           major="${BASH_REMATCH[1]}"
           minor="${BASH_REMATCH[2]}"
-          prerelease="${BASH_REMATCH[3]}"
           if (( major > 25 || (major == 25 && minor > 3) )); then
             echo "::error::$VERSION must be released from vaadin/web-components, only 25.3 and older are released here"
             exit 1
@@ -78,18 +77,7 @@ jobs:
             echo "::warning::Dry run on $GITHUB_REF, the release must be run from the $major.$minor branch"
           fi
 
-          # alpha/beta/rc versions get next-<major>, stable ones latest-<major>.
-          # Never plain `latest` or `next`: those belong to the newest versions,
-          # which are released from vaadin/web-components.
-          if [[ -n "$prerelease" ]]; then
-            dist_tag="next-$major"
-          else
-            dist_tag="latest-$major"
-          fi
-          {
-            echo "dist-tag=$dist_tag"
-            echo "platform-ref=${PLATFORM_REF:-$major.$minor}"
-          } >> "$GITHUB_OUTPUT"
+          echo "platform-ref=${PLATFORM_REF:-$major.$minor}" >> "$GITHUB_OUTPUT"
 
       # The generator writes into ../vaadin, so both repositories are checked
       # out as siblings to reproduce the layout the TeamCity steps assumed.
@@ -117,6 +105,42 @@ jobs:
           # Trusted publishing requires npm >= 11.5.1.
           npx --yes semver -r '>=11.5.1' "$(npm --version)" >/dev/null \
             || { echo "::error::npm $(npm --version) is too old for trusted publishing (need >= 11.5.1)"; exit 1; }
+
+      # Stable versions get latest-<major>, alpha/beta/rc versions next-<major>,
+      # but only if no newer version of that major is published. Otherwise the
+      # tag is for the minor, e.g. latest-25.3, so that releasing an old line
+      # never moves latest-25 backwards. Never plain `latest` or `next`: those
+      # belong to the versions released from vaadin/web-components.
+      - name: Choose npm dist-tag
+        id: tag
+        run: |
+          set -euo pipefail
+          # Fails the release if the published versions can't be read
+          npm view @vaadin/vaadin versions --json > "$RUNNER_TEMP/versions.json"
+          cat > "$RUNNER_TEMP/dist-tag.cjs" <<'SCRIPT'
+          const parse = (version) => {
+            const m = /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)(\d+))?$/.exec(version);
+            // Sorts alpha < beta < rc < stable
+            return m && [+m[1], +m[2], +m[3], m[4] ? ['alpha', 'beta', 'rc'].indexOf(m[4]) : 3, +(m[5] || 0)];
+          };
+          const compare = (a, b) => a.map((n, i) => n - b[i]).find((d) => d !== 0) || 0;
+
+          const published = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+          if (!Array.isArray(published) || published.length === 0) {
+            throw new Error('No published versions found');
+          }
+          const current = parse(process.env.VERSION);
+          const [major, minor] = current;
+          const stable = current[3] === 3;
+          const isOlder = published
+            .map(parse)
+            .filter((v) => v && v[0] === major && (!stable || v[3] === 3))
+            .some((v) => compare(v, current) > 0);
+          console.log(`${stable ? 'latest' : 'next'}-${major}${isOlder ? `.${minor}` : ''}`);
+          SCRIPT
+          dist_tag="$(node "$RUNNER_TEMP/dist-tag.cjs" "$RUNNER_TEMP/versions.json")"
+          echo "npm dist-tag: $dist_tag"
+          echo "dist-tag=$dist_tag" >> "$GITHUB_OUTPUT"
 
       # If an earlier run pushed the tag but failed to publish, publish that
       # tag instead of creating the version again.
@@ -217,7 +241,7 @@ jobs:
           fi
           npm publish --dry-run --access public --tag "$DIST_TAG"
         env:
-          DIST_TAG: ${{ steps.check.outputs.dist-tag }}
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
 
       # Step 3: push the commit and tag together, so neither exists alone.
       - name: Push version update
@@ -231,7 +255,7 @@ jobs:
         if: ${{ !inputs.dry-run }}
         working-directory: vaadin
         env:
-          DIST_TAG: ${{ steps.check.outputs.dist-tag }}
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
         run: |
           set -euo pipefail
           if ! npm publish --access public --provenance --tag "$DIST_TAG"; then
@@ -242,7 +266,7 @@ jobs:
       - name: Summary
         if: always()
         env:
-          DIST_TAG: ${{ steps.check.outputs.dist-tag }}
+          DIST_TAG: ${{ steps.tag.outputs.dist-tag }}
           PLATFORM_REF: ${{ steps.check.outputs.platform-ref }}
           TAGGED: ${{ steps.existing.outputs.tagged }}
         run: |
