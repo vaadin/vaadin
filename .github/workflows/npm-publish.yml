@@ -82,7 +82,7 @@ jobs:
       # The generator writes into ../vaadin, so both repositories are checked
       # out as siblings to reproduce the layout the TeamCity steps assumed.
       - name: Check out vaadin/vaadin
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: vaadin
           fetch-depth: 0
@@ -93,7 +93,7 @@ jobs:
       # makes npm consider auth configured, skip the OIDC exchange, and fail
       # with ENEEDAUTH. See actions/setup-node#1551.
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -163,7 +163,7 @@ jobs:
 
       - name: Check out vaadin/platform
         if: steps.existing.outputs.tagged == 'false'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: vaadin/platform
           ref: ${{ steps.check.outputs.platform-ref }}
